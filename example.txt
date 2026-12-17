@@ -1,0 +1,111 @@
+1
+--
+
+[postgres@node01 19]$ psql
+psql (19.0)
+Type "help" for help.
+
+postgres=# create table test(id int,val varchar(10));
+CREATE TABLE
+postgres=# insert into test values(1,'A');
+INSERT 0 1
+postgres=# insert into test values(1,'B');
+
+
+
+
+
+
+
+^CCancel request sent
+WARNING:  canceling wait for synchronous replication due to user request
+DETAIL:  The transaction has already committed locally, but might not have been replicated to the standby.
+INSERT 0 1
+
+
+[postgres@node02 19]$ /usr/pgsql-19/bin/pg_ctl stop -D /u01/pgsql/19
+waiting for server to shut down.... done
+server stopped
+
+========================================
+
+[postgres@node01 ~]$ psql -p 5432 -d postgres <<'EOF'
+DROP TABLE IF EXISTS async_commit_demo;
+CREATE TABLE async_commit_demo(id serial primary key, ts timestamptz default now());
+SET synchronous_commit = 'off';
+INSERT INTO async_commit_demo(id) SELECT generate_series(1, 50000);
+-- Note max(id) returned before immediate crash:
+SELECT max(id) AS acked_before_crash FROM async_commit_demo;
+EOF
+
+# Simulate sudden power-off / crash immediately:
+pg_ctl -D /u01/pgsql/19 stop -m immediate
+pg_ctl -D /u01/pgsql/19 start
+
+# Check max(id) after recovery + run amcheck/count: database is clean, tail commits may be missing
+psql -p 5432 -d postgres -c "SELECT count(*), max(id) FROM async_commit_demo;"
+DROP TABLE
+CREATE TABLE
+SET
+INSERT 0 50000
+ acked_before_crash
+--------------------
+              50000
+(1 row)
+
+waiting for server to shut down.... done
+server stopped
+waiting for server to start....2026-12-15 03:29:06.191 UTC [16163] LOG:  redirecting log output to logging collector process
+2026-12-15 03:29:06.191 UTC [16163] HINT:  Future log output will appear in directory "log".
+ done
+server started
+ count | max
+-------+-----
+     0 |
+(1 row)
+
+[postgres@node01 ~]$
+
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+psql -p 5432 -d postgres <<'EOF'
+DROP TABLE IF EXISTS ghost_2pc;
+CREATE TABLE ghost_2pc(id int primary key, val text);
+INSERT INTO ghost_2pc VALUES (1, 'initial');
+
+BEGIN;
+UPDATE ghost_2pc SET val = 'locked_by_ghost' WHERE id = 1;
+PREPARE TRANSACTION 'orphaned_xa_tx_01';
+EOF
+DROP TABLE
+CREATE TABLE
+INSERT 0 1
+BEGIN
+UPDATE 1
+PREPARE TRANSACTION
+
+
+[postgres@node01 ~]$  pg_ctl -D /u01/pgsql/19 restart
+waiting for server to shut down.... done
+server stopped
+waiting for server to start....2026-12-15 03:37:43.758 UTC [16367] LOG:  redirecting log output to logging collector process
+2026-12-15 03:37:43.758 UTC [16367] HINT:  Future log output will appear in directory "log".
+ done
+server started
+[postgres@node01 ~]$ psql -p 5432 -d postgres -c "SELECT transaction, gid, prepared, owner FROM pg_prepared_xacts;"
+ transaction |        gid        |           prepared            |  owner
+-------------+-------------------+-------------------------------+----------
+         699 | orphaned_xa_tx_01 | 2026-12-15 03:37:07.875938+00 | postgres
+(1 row)
+
+[postgres@node01 ~]$ psql -p 5432 -d postgres -c "SET lock_timeout = '2s'; UPDATE ghost_2pc SET val = 'new' WHERE id = 1;"
+SET
+ERROR:  canceling statement due to lock timeout
+CONTEXT:  waiting for ShareLock on transaction 699
+while updating tuple (0,1) in relation "ghost_2pc"
+[postgres@node01 ~]$
+[postgres@node01 ~]$ psql -p 5432 -d postgres -c "ROLLBACK PREPARED 'orphaned_xa_tx_01';"
+ROLLBACK PREPARED
+[postgres@node01 ~]$
+
+++++++++++++++++++++++++++++
